@@ -548,6 +548,53 @@ func (s *Store) SearchModulesBySuffix(segment string) ([]CompletionResult, error
 	return results, rows.Err()
 }
 
+// SearchModulesBySegmentPrefix finds qualified modules where any segment starts
+// with prefix. E.g., prefix="Tab" finds "Blinq.Reservation.Tables"; prefix="Reservation"
+// also finds it. The SQL covers all positions: first segment via LIKE 'prefix%',
+// later segments via LIKE '%.prefix%'. Go post-filtering confirms a real segment match.
+func (s *Store) SearchModulesBySegmentPrefix(prefix string) ([]CompletionResult, error) {
+	rows, err := s.db.Query(
+		"SELECT DISTINCT module FROM definitions WHERE (module LIKE ? OR module LIKE ?) AND function = '' AND kind IN ('module', 'defprotocol') ORDER BY module LIMIT 200",
+		prefix+"%", "%."+prefix+"%",
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []CompletionResult
+	for rows.Next() {
+		var r CompletionResult
+		if err := rows.Scan(&r.Module); err != nil {
+			return nil, err
+		}
+		if !moduleHasSegmentPrefix(r.Module, prefix) {
+			continue
+		}
+		r.Kind = "module"
+		results = append(results, r)
+		if len(results) >= 20 {
+			break
+		}
+	}
+	return results, rows.Err()
+}
+
+// moduleHasSegmentPrefix reports whether any dot-separated segment of module
+// starts with prefix.
+func moduleHasSegmentPrefix(module, prefix string) bool {
+	for {
+		if strings.HasPrefix(module, prefix) {
+			return true
+		}
+		dot := strings.IndexByte(module, '.')
+		if dot < 0 {
+			return false
+		}
+		module = module[dot+1:]
+	}
+}
+
 func (s *Store) SearchModules(prefix string) ([]CompletionResult, error) {
 	rows, err := s.db.Query(
 		"SELECT DISTINCT module FROM definitions WHERE module LIKE ? AND function = '' AND kind IN ('module', 'defprotocol') ORDER BY module LIMIT 100",

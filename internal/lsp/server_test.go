@@ -752,6 +752,348 @@ end`)
 	}
 }
 
+func TestCompletion_AutoInsertAlias_AlphabeticalOrder(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule MyApp.Accounts do
+  def create(attrs) do
+    :ok
+  end
+end
+`)
+
+	uri := "file:///test.ex"
+	// MyApp.Aaa < MyApp.Accounts < MyApp.Zzz — new alias must land between them at line 3
+	server.docs.Set(uri, `defmodule MyModule do
+  use SomeLib
+  alias MyApp.Aaa
+  alias MyApp.Zzz
+
+  MyApp.Accounts.
+end`)
+
+	// "  MyApp.Accounts." is 17 chars; cursor at 17
+	items := completionAt(t, server, uri, 5, 17)
+
+	var createItem *protocol.CompletionItem
+	for i := range items {
+		if items[i].FilterText == "create" {
+			createItem = &items[i]
+			break
+		}
+	}
+	if createItem == nil {
+		t.Fatal("expected 'create' completion")
+	}
+	if len(createItem.AdditionalTextEdits) == 0 {
+		t.Fatal("expected AdditionalTextEdits")
+	}
+	aliasEdit := createItem.AdditionalTextEdits[0]
+	if !strings.Contains(aliasEdit.NewText, "alias MyApp.Accounts") {
+		t.Errorf("unexpected alias text: %q", aliasEdit.NewText)
+	}
+	// Should insert at line 3 (before "alias MyApp.Zzz"), not after it
+	if aliasEdit.Range.Start.Line != 3 {
+		t.Errorf("expected alias inserted at line 3 (before MyApp.Zzz), got line %d", aliasEdit.Range.Start.Line)
+	}
+}
+
+func TestCompletion_AutoInsertAlias_AfterDot(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule MyApp.Accounts do
+  def create(attrs) do
+    :ok
+  end
+end
+`)
+
+	uri := "file:///test.ex"
+	server.docs.Set(uri, `defmodule MyModule do
+  use SomeLib
+
+  MyApp.Accounts.
+end`)
+
+	// "  MyApp.Accounts." is 17 chars; cursor at 17 = after the trailing dot
+	items := completionAt(t, server, uri, 3, 17)
+	if len(items) == 0 {
+		t.Fatal("expected completions")
+	}
+
+	// applySnippet sets Label="create/1" and FilterText="create"
+	var createItem *protocol.CompletionItem
+	for i := range items {
+		if items[i].FilterText == "create" {
+			createItem = &items[i]
+			break
+		}
+	}
+	if createItem == nil {
+		t.Fatal("expected 'create' in completions")
+	}
+	if len(createItem.AdditionalTextEdits) == 0 {
+		t.Fatal("expected AdditionalTextEdits for auto-alias insertion")
+	}
+
+	// First edit: insert alias
+	aliasEdit := createItem.AdditionalTextEdits[0]
+	if !strings.Contains(aliasEdit.NewText, "alias MyApp.Accounts") {
+		t.Errorf("expected alias insertion, got %q", aliasEdit.NewText)
+	}
+	if aliasEdit.Range.Start.Character != 0 || aliasEdit.Range.End.Character != 0 {
+		t.Errorf("alias edit should be an insertion (zero-length range), got %+v", aliasEdit.Range)
+	}
+
+	// Second edit: replace "MyApp.Accounts." with "Accounts." on the current line
+	if len(createItem.AdditionalTextEdits) < 2 {
+		t.Fatal("expected second edit to replace module prefix with short form")
+	}
+	replaceEdit := createItem.AdditionalTextEdits[1]
+	if replaceEdit.NewText != "Accounts." {
+		t.Errorf("expected 'Accounts.' as replacement, got %q", replaceEdit.NewText)
+	}
+	if replaceEdit.Range.Start.Line != 3 {
+		t.Errorf("expected replacement on line 3, got %d", replaceEdit.Range.Start.Line)
+	}
+}
+
+func TestCompletion_AutoInsertAlias_WithFuncPrefix(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule MyApp.Accounts do
+  def create(attrs) do
+    :ok
+  end
+end
+`)
+
+	uri := "file:///test.ex"
+	server.docs.Set(uri, `defmodule MyModule do
+  use SomeLib
+
+  MyApp.Accounts.cr
+end`)
+
+	// "  MyApp.Accounts.cr" is 19 chars; cursor at 19 = after 'r'
+	items := completionAt(t, server, uri, 3, 19)
+	if len(items) == 0 {
+		t.Fatal("expected completions")
+	}
+
+	var createItem *protocol.CompletionItem
+	for i := range items {
+		if items[i].FilterText == "create" {
+			createItem = &items[i]
+			break
+		}
+	}
+	if createItem == nil {
+		t.Fatal("expected 'create' in completions")
+	}
+	if len(createItem.AdditionalTextEdits) == 0 {
+		t.Fatal("expected AdditionalTextEdits for auto-alias insertion")
+	}
+	aliasEdit := createItem.AdditionalTextEdits[0]
+	if !strings.Contains(aliasEdit.NewText, "alias MyApp.Accounts") {
+		t.Errorf("expected alias insertion, got %q", aliasEdit.NewText)
+	}
+}
+
+func TestCompletion_AutoInsertAlias_AlreadyAliased(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule MyApp.Accounts do
+  def create(attrs) do
+    :ok
+  end
+end
+`)
+
+	uri := "file:///test.ex"
+	// MyApp.Accounts is already aliased; typing "Accounts." should not produce alias edits
+	server.docs.Set(uri, `defmodule MyModule do
+  alias MyApp.Accounts
+
+  Accounts.
+end`)
+
+	items := completionAt(t, server, uri, 3, 11)
+	if len(items) == 0 {
+		t.Fatal("expected completions")
+	}
+	for _, item := range items {
+		if len(item.AdditionalTextEdits) > 0 {
+			t.Errorf("item %q should have no AdditionalTextEdits when module is already aliased", item.Label)
+		}
+	}
+}
+
+func TestCompletion_AutoInsertAlias_NoDotsNoEdits(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule Accounts do
+  def create(attrs) do
+    :ok
+  end
+end
+`)
+
+	uri := "file:///test.ex"
+	server.docs.Set(uri, `defmodule MyModule do
+  use SomeLib
+
+  Accounts.
+end`)
+
+	items := completionAt(t, server, uri, 3, 11)
+	for _, item := range items {
+		if len(item.AdditionalTextEdits) > 0 {
+			t.Errorf("item %q should have no AdditionalTextEdits for single-segment module", item.Label)
+		}
+	}
+}
+
+func TestCompletion_AutoInsertAlias_ExactAliasAlreadyPresent(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule MyApp.Accounts do
+  def create(attrs) do
+    :ok
+  end
+end
+`)
+
+	uri := "file:///test.ex"
+	// alias MyApp.Accounts exists; user typed full path anyway — no duplicate alias
+	server.docs.Set(uri, `defmodule MyModule do
+  alias MyApp.Accounts
+
+  MyApp.Accounts.
+end`)
+
+	// "  MyApp.Accounts." is 17 chars; cursor at 17 = after the trailing dot
+	items := completionAt(t, server, uri, 3, 17)
+	if len(items) == 0 {
+		t.Fatal("expected completions")
+	}
+	for _, item := range items {
+		if len(item.AdditionalTextEdits) > 0 {
+			t.Errorf("item %q should have no AdditionalTextEdits when alias already present", item.Label)
+		}
+	}
+}
+
+func TestCompletion_AliasSegment_ByLastSegment(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/tables.ex", `defmodule Blinq.Reservation.Tables do
+end
+`)
+
+	uri := "file:///test.ex"
+	server.docs.Set(uri, `defmodule MyModule do
+  use SomeLib
+
+  Tables
+end`)
+
+	// cursor after "Tables" on line 3: "  Tables" = 9 chars → col 9
+	items := completionAt(t, server, uri, 3, 9)
+
+	var found *protocol.CompletionItem
+	for i := range items {
+		if items[i].Detail == "Blinq.Reservation.Tables" {
+			found = &items[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("expected Blinq.Reservation.Tables suggestion when typing 'Tables'")
+	}
+	if found.Label != "Tables" {
+		t.Errorf("expected label 'Tables', got %q", found.Label)
+	}
+	if len(found.AdditionalTextEdits) == 0 {
+		t.Fatal("expected AdditionalTextEdits to insert alias")
+	}
+	aliasEdit := found.AdditionalTextEdits[0]
+	if !strings.Contains(aliasEdit.NewText, "alias Blinq.Reservation.Tables") {
+		t.Errorf("expected alias insertion, got %q", aliasEdit.NewText)
+	}
+}
+
+func TestCompletion_AliasSegment_ByMiddleSegment(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/tables.ex", `defmodule Blinq.Reservation.Tables do
+end
+`)
+
+	uri := "file:///test.ex"
+	server.docs.Set(uri, `defmodule MyModule do
+  use SomeLib
+
+  Reservation
+end`)
+
+	// "  Reservation" = 13 chars → col 13
+	items := completionAt(t, server, uri, 3, 13)
+
+	var found *protocol.CompletionItem
+	for i := range items {
+		if items[i].Detail == "Blinq.Reservation.Tables" {
+			found = &items[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("expected Blinq.Reservation.Tables suggestion when typing 'Reservation'")
+	}
+	// TextEdit should replace "Reservation" with the last segment "Tables"
+	if found.TextEdit == nil || found.TextEdit.NewText != "Tables" {
+		t.Errorf("expected TextEdit replacing typed text with 'Tables', got %+v", found.TextEdit)
+	}
+	if len(found.AdditionalTextEdits) == 0 {
+		t.Fatal("expected AdditionalTextEdits to insert alias")
+	}
+	if !strings.Contains(found.AdditionalTextEdits[0].NewText, "alias Blinq.Reservation.Tables") {
+		t.Errorf("expected alias insertion, got %q", found.AdditionalTextEdits[0].NewText)
+	}
+}
+
+func TestCompletion_AliasSegment_AlreadyAliased(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	indexFile(t, server.store, server.projectRoot, "lib/tables.ex", `defmodule Blinq.Reservation.Tables do
+end
+`)
+
+	uri := "file:///test.ex"
+	server.docs.Set(uri, `defmodule MyModule do
+  alias Blinq.Reservation.Tables
+
+  Tables
+end`)
+
+	items := completionAt(t, server, uri, 3, 9)
+
+	for _, item := range items {
+		if item.Detail == "Blinq.Reservation.Tables" && len(item.AdditionalTextEdits) > 0 {
+			t.Error("should not offer alias insertion when alias already present")
+		}
+	}
+}
+
 func TestCompletion_AliasBlock_SimplePrefix(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()

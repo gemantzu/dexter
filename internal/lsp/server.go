@@ -795,7 +795,6 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		return nil, nil
 	}
 
-	insertLine, indent := findAliasInsertPoint(lines)
 	var actions []protocol.CodeAction
 
 	// Case 1: Fully qualified module in the store (e.g. "MyApp.RandomAPI.Client").
@@ -803,6 +802,7 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	if strings.Contains(moduleRef, ".") {
 		if defResults, err := s.store.LookupModule(moduleRef); err == nil && len(defResults) > 0 {
 			lastSegment := moduleLastSegment(moduleRef)
+			insertLine, indent := findAliasInsertPointAlphabetical(lines, moduleRef)
 			aliasText := indent + "alias " + moduleRef + "\n"
 
 			exprStart := exprCtx.ExprStart
@@ -854,6 +854,7 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 					aliasTarget = strings.TrimSuffix(r.Module, moduleRef[len(firstSegment):])
 				}
 
+				insertLine, indent := findAliasInsertPointAlphabetical(lines, aliasTarget)
 				aliasText := indent + "alias " + aliasTarget + "\n"
 				actions = append(actions, protocol.CodeAction{
 					Title: "Add alias " + aliasTarget,
@@ -912,6 +913,99 @@ func findAliasInsertPoint(lines []string) (insertLine int, indent string) {
 	}
 	return 0, lastIndent
 }
+
+// findAliasInsertPointAlphabetical returns the 0-based line number and indent
+// for inserting "alias newModule" in alphabetical order among existing alias lines.
+// Falls back to findAliasInsertPoint when no alias lines exist yet.
+func findAliasInsertPointAlphabetical(lines []string, newModule string) (insertLine int, indent string) {
+	moduleLineFound := false
+	lastAlias := -1
+	lastAliasIndent := "  "
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "defmodule ") {
+			moduleLineFound = true
+			continue
+		}
+		if !moduleLineFound {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "alias ") {
+			continue
+		}
+		lineIndent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		existing := aliasModuleName(trimmed)
+		if existing > newModule {
+			return i, lineIndent
+		}
+		lastAlias = i
+		lastAliasIndent = lineIndent
+	}
+
+	if lastAlias >= 0 {
+		return lastAlias + 1, lastAliasIndent
+	}
+	return findAliasInsertPoint(lines)
+}
+
+// aliasModuleName extracts the module name from a trimmed alias line.
+// "alias Foo.Bar, as: Baz" → "Foo.Bar"
+func aliasModuleName(trimmed string) string {
+	rest := strings.TrimPrefix(trimmed, "alias ")
+	if idx := strings.IndexByte(rest, ','); idx >= 0 {
+		rest = rest[:idx]
+	}
+	return strings.TrimSpace(rest)
+}
+
+// buildAutoAliasEdits returns additionalTextEdits to automatically insert an alias
+// when completing functions from a qualified module reference that is not yet aliased.
+// In afterDot mode (cursor right after "Full.Module."), it also replaces the full
+// module prefix with just the last segment so the completed call reads "Module.func".
+func buildAutoAliasEdits(moduleRef, resolved string, aliases map[string]string, lines []string, lineNum, prefixStartCol int, afterDot bool) []protocol.TextEdit {
+	if !strings.Contains(moduleRef, ".") {
+		return nil
+	}
+	firstSeg := moduleRef[:strings.IndexByte(moduleRef, '.')]
+	if _, ok := aliases[firstSeg]; ok {
+		return nil
+	}
+	lastSeg := moduleLastSegment(resolved)
+	if fullMod, ok := aliases[lastSeg]; ok && fullMod == resolved {
+		return nil
+	}
+
+	insertLine, indent := findAliasInsertPointAlphabetical(lines, resolved)
+	if insertLine > lineNum {
+		return nil
+	}
+	aliasText := indent + "alias " + resolved + "\n"
+	edits := []protocol.TextEdit{
+		{
+			Range: protocol.Range{
+				Start: protocol.Position{Line: uint32(insertLine), Character: 0},
+				End:   protocol.Position{Line: uint32(insertLine), Character: 0},
+			},
+			NewText: aliasText,
+		},
+	}
+
+	if afterDot && insertLine < lineNum {
+		modulePrefix := moduleRef + "."
+		shortPrefix := lastSeg + "."
+		edits = append(edits, protocol.TextEdit{
+			Range: protocol.Range{
+				Start: protocol.Position{Line: uint32(lineNum), Character: uint32(prefixStartCol)},
+				End:   protocol.Position{Line: uint32(lineNum), Character: uint32(prefixStartCol + len(modulePrefix))},
+			},
+			NewText: shortPrefix,
+		})
+	}
+
+	return edits
+}
+
 func (s *Server) CodeLens(ctx context.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 	return nil, nil
 }
@@ -1008,6 +1102,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		if err != nil {
 			return nil, nil
 		}
+		aliasEdits := buildAutoAliasEdits(moduleRef, resolved, aliases, lines, lineNum, prefixStartCol, afterDot)
 		for _, r := range results {
 			if funcPrefix != "" && !strings.HasPrefix(r.Function, funcPrefix) {
 				continue
@@ -1020,6 +1115,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 					"filePath": r.FilePath,
 					"line":     r.Line,
 				},
+				AdditionalTextEdits: aliasEdits,
 			}
 			applySnippet(&item, r.Function, r.Arity, r.Params, inPipe, s.snippetSupport)
 			items = append(items, item)
@@ -1096,6 +1192,55 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		}
 		for _, r := range results {
 			addModuleItem(r.Module, "module")
+		}
+
+		// Suggest qualified modules where any segment starts with moduleRef,
+		// with auto-alias insertion. Only when no dots typed (single segment).
+		if !strings.Contains(moduleRef, ".") {
+			segResults, err := s.store.SearchModulesBySegmentPrefix(moduleRef)
+			if err == nil {
+				seenAlias := make(map[string]bool)
+				for _, r := range segResults {
+					if !strings.Contains(r.Module, ".") {
+						continue // top-level module, already covered by SearchModules
+					}
+					if seenAlias[r.Module] {
+						continue
+					}
+					lastSeg := moduleLastSegment(r.Module)
+					if fullMod, ok := aliases[lastSeg]; ok && fullMod == r.Module {
+						continue // alias already present
+					}
+					if _, ok := aliases[lastSeg]; ok {
+						continue // short name taken by a different alias
+					}
+					insertLine, indent := findAliasInsertPointAlphabetical(lines, r.Module)
+					if insertLine > lineNum {
+						continue
+					}
+					seenAlias[r.Module] = true
+					aliasText := indent + "alias " + r.Module + "\n"
+					items = append(items, protocol.CompletionItem{
+						Label:      lastSeg,
+						Kind:       protocol.CompletionItemKindModule,
+						Detail:     r.Module,
+						FilterText: r.Module,
+						TextEdit: &protocol.TextEdit{
+							Range:   prefixRange,
+							NewText: lastSeg,
+						},
+						AdditionalTextEdits: []protocol.TextEdit{
+							{
+								Range: protocol.Range{
+									Start: protocol.Position{Line: uint32(insertLine), Character: 0},
+									End:   protocol.Position{Line: uint32(insertLine), Character: 0},
+								},
+								NewText: aliasText,
+							},
+						},
+					})
+				}
+			}
 		}
 	} else if funcPrefix != "" {
 		seen := make(map[string]bool)
